@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0">
+  <title>Zygo Korea Inventory System</title>
+  <script src="./config.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@0.469.0"></script>
+  <script src="https://unpkg.com/@zxing/library@0.21.3"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrious/4.0.2/qrious.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.8/index.global.min.js"></script>
+  <style>
+    .glass { background: rgba(255, 255, 255, 0.98); backdrop-filter: blur(15px); }
+    #loader { display: none; position: fixed; inset: 0; z-index: 9999; background: rgba(255,255,255,0.85); align-items: center; justify-content: center; }
+    .modal-overlay { display: none; position: fixed; inset: 0; z-index: 1000; background: rgba(15, 23, 42, 0.75); align-items: center; justify-content: center; padding: 16px; }
+    #video-container { position: relative; width: 100%; max-width: 340px; aspect-ratio: 1/1; background: #000; border-radius: 28px; overflow: hidden; border: 4px solid #fff; }
+    #video { width: 100%; height: 100%; object-fit: cover; }
+    .scan-guide { position: absolute; inset: 52px; border: 2px solid #6366f1; border-radius: 14px; box-shadow: 0 0 0 4000px rgba(0,0,0,0.5); }
+    #zoom-slider { width: 80%; margin-top: 15px; accent-color: #6366f1; height: 6px; }
+    .txn-modal-content { width: 100%; max-width: 440px; max-height: 90vh; border-radius: 28px; display: flex; flex-direction: column; }
+    @media print {
+      @page { size: A4 portrait; margin: 0; }
+      body { margin: 0; padding: 0; background: #fff !important; }
+      body * { visibility: hidden; }
+      #label-print-sheet, #label-print-sheet * { visibility: visible; }
+      #label-print-sheet { position: fixed; left: 0; top: 0; width: 210mm; box-shadow: none !important; border: none !important; background: #fff !important; }
+      .label-cell { border: none !important; }
+    }
+  </style>
+</head>
+<body class="bg-slate-50 min-h-screen text-slate-900">
+  <div id="loader">
+    <div class="flex flex-col items-center gap-3">
+      <div class="w-10 h-10 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin"></div>
+      <span class="text-xs font-bold text-indigo-600">처리 중...</span>
+    </div>
+  </div>
+
+  <div id="scan-modal" class="modal-overlay">
+    <div class="glass p-6 rounded-[32px] w-full max-w-sm flex flex-col items-center shadow-2xl">
+      <div class="w-full flex justify-between items-center mb-4 px-2">
+        <span class="text-[10px] font-black text-indigo-600 tracking-widest uppercase">Live QR Scanning</span>
+        <div class="flex gap-1"><div class="w-2 h-2 bg-red-500 rounded-full animate-pulse"></div></div>
+      </div>
+      <div id="video-container">
+        <video id="video" playsinline muted autoplay></video>
+        <div class="scan-guide"></div>
+      </div>
+      <input type="range" id="zoom-slider" min="1" max="5" step="0.1" value="1">
+      <p id="scan-status-msg" class="text-[10px] text-slate-500 mt-3 font-bold text-center">사각형 안에 QR을 맞추세요 (15~20cm 거리 유지)</p>
+      <input type="file" id="qr-photo-input" accept="image/*" capture="environment" class="hidden" onchange="decodeQRFromPhoto(event)">
+      <button type="button" onclick="document.getElementById('qr-photo-input').click()" class="mt-3 w-full bg-emerald-50 text-emerald-700 p-3.5 rounded-2xl font-bold text-xs">사진 찍어서 QR 인식 (폴백)</button>
+      <button type="button" onclick="switchToManualInput()" class="mt-2 w-full bg-indigo-50 text-indigo-600 p-3.5 rounded-2xl font-bold text-xs">시리얼 번호 직접 입력하기</button>
+      <button type="button" onclick="stopScanner()" class="mt-2 w-full bg-slate-900 text-white p-3.5 rounded-2xl font-black text-xs">CLOSE</button>
+    </div>
+  </div>
+
+  <div id="txn-modal" class="modal-overlay">
+    <div class="glass txn-modal-content shadow-2xl border border-white/60 overflow-hidden">
+      <div class="px-6 pt-5 pb-3 border-b border-slate-100 flex justify-between items-center bg-white">
+        <div class="min-w-0 flex-1 pr-2">
+          <span id="item-badge" class="inline-block px-2 py-0.5 rounded-md text-[10px] font-black uppercase bg-indigo-50 text-indigo-600 mb-1">기존 등록 품목</span>
+          <h3 id="modal-title" class="font-black text-slate-900 text-base tracking-tight truncate">입출고 처리</h3>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" onclick="openQRFromTxnModal()" class="px-2.5 py-2 bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 rounded-xl text-[11px] font-black flex items-center gap-1 transition"><i data-lucide="qr-code" class="w-4 h-4"></i> QR</button>
+          <button onclick="closeModals()" class="p-2 bg-slate-100 rounded-full text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
+        </div>
+      </div>
+
+      <form id="txn-form" onsubmit="submitTxnForm(event)" class="p-6 overflow-y-auto space-y-4 flex-1">
+        <div>
+          <label class="text-[10px] font-black text-slate-400 uppercase ml-1 mb-1.5 block">구분 선택 (입고 / 출고)</label>
+          <div class="grid grid-cols-2 gap-2.5">
+            <button type="button" id="btn-mode-in" onclick="setTxnMode('IN')" class="h-12 rounded-2xl font-black text-sm flex items-center justify-center gap-2 border-2 transition"><i data-lucide="arrow-down-left" class="w-4 h-4"></i> 입고 (IN)</button>
+            <button type="button" id="btn-mode-out" onclick="setTxnMode('OUT')" class="h-12 rounded-2xl font-black text-sm flex items-center justify-center gap-2 border-2 transition"><i data-lucide="arrow-up-right" class="w-4 h-4"></i> 출고 (OUT)</button>
+          </div>
+          <input type="hidden" id="txn-type" name="txnType" value="IN">
+        </div>
+
+        <div class="bg-slate-50 p-3.5 rounded-2xl border border-slate-100 grid grid-cols-2 gap-3 items-center">
+          <div>
+            <span class="text-[10px] font-bold text-slate-400 block">현재 재고 / 변경 후</span>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+              <span id="display-current-qty" class="text-sm font-bold text-slate-500">0</span>
+              <i data-lucide="arrow-right" class="w-3 h-3 text-slate-300"></i>
+              <span id="display-after-qty" class="text-lg font-black text-indigo-600">1</span>
+            </div>
+          </div>
+          <div>
+            <label class="text-[10px] font-black text-slate-500 uppercase block mb-1">입출고 수량 (Qty) *</label>
+            <input type="number" id="field-qty" name="qty" value="1" min="1" oninput="updateQtyPreview()" required class="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white font-black text-indigo-600 text-base outline-none focus:border-indigo-500">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 gap-3">
+          <div>
+            <label class="text-[10px] font-bold text-slate-400 uppercase ml-1 mb-1 block">SerialNumber *</label>
+            <input type="text" id="field-serial" name="serial" oninput="onSerialInput(this.value)" required class="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-bold text-sm outline-none focus:bg-white focus:border-indigo-500">
+          </div>
+          <div>
+            <label class="text-[10px] font-bold text-slate-400 uppercase ml-1 mb-1 block">ProductName *</label>
+            <input type="text" id="field-productName" name="productName" required class="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-semibold text-sm outline-none focus:bg-white focus:border-indigo-500">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="text-[10px] font-bold text-slate-400 uppercase ml-1 mb-1 block">Status (상태)</label>
+            <select id="field-status" name="status" class="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 font-bold text-xs outline-none focus:bg-white focus:border-indigo-500">
+              <option value="In Stock">In Stock (재고있음)</option>
+              <option value="Rent">Rent (대여출고)</option>
+              <option value="Demo">Demo (데모출고)</option>
+              <option value="Sale">Sale (판매출고)</option>
+              <option value="Out of Stock">Out of Stock (재고없음)</option>
+            </select>
+          </div>
+          <div>
+            <label class="text-[10px] font-bold text-slate-400 uppercase ml-1 mb-1 block">Location (위치)</label>
+            <input type="text" id="field-location" name="location" value="Warehouse" class="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-semibold text-xs outline-none focus:bg-white focus:border-indigo-500">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="text-[10px] font-bold text-slate-400 uppercase ml-1 mb-1 block">PriceUSD ($)</label>
+            <input type="number" step="0.01" id="field-priceUSD" name="priceUSD" value="0" class="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-semibold text-xs outline-none focus:bg-white focus:border-indigo-500">
+          </div>
+          <div>
+            <label class="text-[10px] font-bold text-slate-400 uppercase ml-1 mb-1 block">Unit (단위)</label>
+            <input type="text" id="field-unit" name="unit" value="EA" class="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-semibold text-xs outline-none focus:bg-white focus:border-indigo-500">
+          </div>
+        </div>
+
+        <div>
+          <label class="text-[10px] font-bold text-slate-400 uppercase ml-1 mb-1 block">Memo (구성품 / 메모)</label>
+          <input type="text" id="field-memo" name="memo" class="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-medium text-xs outline-none focus:bg-white focus:border-indigo-500">
+        </div>
+
+        <div>
+          <label class="text-[10px] font-bold text-slate-400 uppercase ml-1 mb-1 block">Descripstion (입출고 사유 / 대여처)</label>
+          <input type="text" id="field-descripstion" name="descripstion" class="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-medium text-xs outline-none focus:bg-white focus:border-indigo-500">
+        </div>
+
+        <div class="flex justify-between items-center text-[10px] text-slate-400 px-1 pt-1">
+          <span>LastTxnDate (자동 기록)</span>
+          <span id="display-last-date" class="font-bold text-slate-500">-</span>
+        </div>
+
+        <div class="flex gap-2 pt-2">
+          <button type="submit" id="btn-submit-txn" class="flex-[2] bg-indigo-600 text-white h-12 rounded-2xl font-black text-xs uppercase shadow-lg shadow-indigo-100 active:scale-95 transition">저장하기</button>
+          <button type="button" onclick="closeModals()" class="flex-1 bg-slate-100 text-slate-500 h-12 rounded-2xl font-bold text-xs active:scale-95 transition">취소</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <nav class="bg-white border-b border-slate-100 p-4 sticky top-0 z-50 flex justify-between items-center gap-2">
+    <div class="flex items-center gap-2">
+      <div class="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white"><i data-lucide="box" class="w-5 h-5"></i></div>
+      <h1 class="font-black text-lg tracking-tighter italic">ZYGO</h1>
+    </div>
+    <button onclick="setActorEmail()" id="userDisplay" class="text-[10px] font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-full truncate max-w-[220px]"></button>
+  </nav>
+
+  <main class="max-w-5xl mx-auto p-4 space-y-6 pb-20">
+    <div class="grid grid-cols-3 md:grid-cols-5 gap-3">
+      <button onclick="startScanner()" class="bg-white p-4 rounded-[24px] border border-slate-100 flex flex-col items-center shadow-sm active:scale-95 transition"><i data-lucide="maximize" class="text-indigo-600 mb-2 w-5 h-5"></i><span class="text-[10px] font-black uppercase">Live Scan</span></button>
+      <button onclick="openTxnModal('', 'IN')" class="bg-white p-4 rounded-[24px] border border-slate-100 flex flex-col items-center shadow-sm active:scale-95 transition"><i data-lucide="plus-circle" class="text-emerald-600 mb-2 w-5 h-5"></i><span class="text-[10px] font-black uppercase">입출고 / 등록</span></button>
+      <button onclick="switchMainTab('inventory')" id="tab-btn-inventory" class="bg-indigo-600 text-white p-4 rounded-[24px] flex flex-col items-center shadow-indigo-100 shadow-xl active:scale-95 transition"><i data-lucide="list" class="mb-2 w-5 h-5"></i><span class="text-[10px] font-black uppercase">Inventory</span></button>
+      <button onclick="switchMainTab('qr-print')" id="tab-btn-qr-print" class="bg-white text-slate-700 p-4 rounded-[24px] border border-slate-100 flex flex-col items-center shadow-sm active:scale-95 transition"><i data-lucide="printer" class="text-indigo-600 mb-2 w-5 h-5"></i><span class="text-[10px] font-black uppercase">PC 라벨 출력</span></button>
+      <button onclick="downloadCSV()" class="bg-white p-4 rounded-[24px] border border-slate-100 flex flex-col items-center shadow-sm active:scale-95 transition col-span-2 md:col-span-1"><i data-lucide="download" class="text-slate-400 mb-2 w-5 h-5"></i><span class="text-[10px] font-black uppercase">CSV Logs</span></button>
+    </div>
+
+    <section id="inventory-list-section" class="bg-white p-5 rounded-[32px] border border-slate-100 shadow-sm overflow-hidden">
+      <div class="flex gap-2 mb-4">
+        <div class="flex-1 relative">
+          <i data-lucide="search" class="absolute left-3 top-2.5 w-4 h-4 text-slate-300"></i>
+          <input type="text" id="table-search" oninput="filterTable()" placeholder="Serial, Product, Location 검색..." class="w-full pl-9 pr-4 py-2 bg-slate-50 rounded-xl text-xs outline-none border border-transparent focus:border-indigo-100">
+        </div>
+      </div>
+      <div class="overflow-x-auto rounded-xl">
+        <table class="w-full text-[11px]">
+          <thead id="inventory-header" class="bg-slate-50 text-slate-400 uppercase font-bold"></thead>
+          <tbody id="inventory-body" class="divide-y divide-slate-50"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="qr-print-section" class="hidden bg-white p-6 rounded-[32px] border border-slate-100 shadow-sm space-y-5">
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+        <div>
+          <h2 id="print-section-title" class="font-black text-base text-slate-900">PC 라벨 일괄 출력 (아이라벨 CL440 / 44칸)</h2>
+          <p id="print-section-desc" class="text-xs text-slate-400 mt-0.5">48.5×25.4mm (4열×11행) · 인쇄 창에서 배율 100%(실제 크기), 여백 없음을 선택하세요.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+          <button onclick="toggleSelectAllQR(true)" class="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-xl text-xs font-bold">모두 선택</button>
+          <button onclick="toggleSelectAllQR(false)" class="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold">선택 초기화</button>
+          <button onclick="window.print()" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-md shadow-indigo-100"><i data-lucide="printer" class="w-4 h-4"></i> A4 인쇄 (<span id="selected-qr-count">0</span>/<span id="max-cells-count">44</span>칸)</button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-6 gap-2.5 bg-slate-50 p-3.5 rounded-2xl border border-slate-100 text-xs">
+        <div class="md:col-span-2">
+          <label class="text-[10px] font-black text-indigo-600 block mb-1">라벨지 규격 선택</label>
+          <select id="cfg-label-preset" onchange="onLabelPresetChange()" class="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white font-bold text-slate-800 outline-none">
+            <option value="CL440">아이라벨 CL440 (44칸 · 48.5×25.4mm)</option>
+            <option value="CL650">폼텍 LQ-3165 / 아이라벨 CL650 (65칸 · 38.1×21.2mm)</option>
+          </select>
+        </div>
+        <div><label class="text-[10px] font-bold text-slate-400 block mb-1">위쪽 여백 (mm)</label><input type="number" step="0.5" id="cfg-margin-top" value="9.0" oninput="updateLabelSheetPreview()" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold"></div>
+        <div><label class="text-[10px] font-bold text-slate-400 block mb-1">왼쪽 여백 (mm)</label><input type="number" step="0.5" id="cfg-margin-left" value="5.0" oninput="updateLabelSheetPreview()" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold"></div>
+        <div><label class="text-[10px] font-bold text-slate-400 block mb-1">가로/세로 간격 (mm)</label><div class="flex gap-1"><input type="number" step="0.5" id="cfg-gap-x" value="2.0" oninput="updateLabelSheetPreview()" class="w-1/2 px-1.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold text-center"><input type="number" step="0.5" id="cfg-gap-y" value="0.0" oninput="updateLabelSheetPreview()" class="w-1/2 px-1.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold text-center"></div></div>
+        <div><label class="text-[10px] font-bold text-slate-400 block mb-1">시작 빈칸 건너뛰기</label><input type="number" min="0" max="64" id="cfg-skip-cells" value="0" oninput="updateLabelSheetPreview()" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold"></div>
+      </div>
+
+      <div class="space-y-2">
+        <div class="flex items-center gap-2">
+          <input type="text" id="qr-print-search" oninput="filterQRChecklist()" placeholder="출력할 Serial 또는 Product Name 검색..." class="flex-1 px-3.5 py-2 bg-slate-50 rounded-xl text-xs border border-slate-200 outline-none focus:border-indigo-400">
+          <button onclick="toggleSelectVisibleQR()" class="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold shrink-0">검색 결과만 모두 선택</button>
+        </div>
+        <div class="max-h-56 overflow-y-auto border border-slate-100 rounded-2xl divide-y divide-slate-50" id="qr-print-checklist"></div>
+      </div>
+
+      <div class="overflow-x-auto bg-slate-100 p-4 rounded-2xl flex justify-center">
+        <div id="label-print-sheet" class="bg-white shadow-md box-border" style="width: 210mm; min-height: 297mm;"></div>
+      </div>
+    </section>
+
+    <div class="bg-white p-4 rounded-[32px] border border-slate-100 shadow-sm"><div id="calendar"></div></div>
+  </main>
+
+  <div id="serial-log-modal" class="modal-overlay">
+    <div class="glass p-6 rounded-[32px] w-full max-w-lg max-h-[75vh] flex flex-col">
+      <div class="flex justify-between items-center mb-4 border-b pb-4">
+        <h3 id="log-modal-title" class="font-black text-sm uppercase italic text-indigo-900 tracking-tighter">History Logs</h3>
+        <div class="flex items-center gap-2">
+          <button id="btn-log-to-txn" class="px-3 py-1.5 bg-indigo-600 text-white rounded-xl text-[10px] font-bold">입출고 처리</button>
+          <button onclick="closeModals()" class="p-2 bg-slate-50 rounded-full"><i data-lucide="x" class="w-4 h-4 text-slate-400"></i></button>
+        </div>
+      </div>
+      <div class="overflow-y-auto flex-1"><table class="w-full text-[10px]"><tbody id="serial-log-body"></tbody></table></div>
+    </div>
+  </div>
+
+  <div id="qr-modal" class="modal-overlay">
+    <div class="glass p-6 rounded-[36px] w-80 flex flex-col items-center shadow-2xl">
+      <div class="w-10 h-10 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mb-3"><i data-lucide="qr-code" class="w-5 h-5"></i></div>
+      <div id="qrcode-display" class="bg-white p-2 rounded-2xl border border-slate-200 mb-2 flex justify-center items-center"></div>
+      <p class="text-[10px] text-slate-500 text-center mb-4 leading-relaxed">아이폰에서는 아래 <b>[무선 라벨 앱 공유]</b>를 누르거나<br>위 이미지를 <b>길게 눌러 사진에 저장</b>하세요.</p>
+      <button onclick="shareQRForMobileLabel()" class="w-full bg-emerald-600 text-white p-3.5 rounded-2xl font-black text-xs uppercase shadow-lg shadow-emerald-100 mb-2 flex items-center justify-center gap-1.5"><i data-lucide="share" class="w-4 h-4"></i> 무선 라벨 앱 공유 / 저장</button>
+      <button onclick="saveQRToDriveAction()" class="w-full bg-indigo-600 text-white p-3.5 rounded-2xl font-black text-xs uppercase shadow-lg shadow-indigo-100 mb-2">구글 드라이브 저장 & 원본 열기</button>
+      <button onclick="closeModals()" class="text-slate-400 font-bold text-[10px] uppercase mt-1">Close</button>
+    </div>
+  </div>
+
+  <script>
+  const API_URL = (window.ZYGO_CONFIG && window.ZYGO_CONFIG.API_URL) || '';
+  const API_KEY = (window.ZYGO_CONFIG && window.ZYGO_CONFIG.API_KEY) || '';
+  let calendar = null, allLogs = [], masterData = [], headerMap = {}, codeReader = null, videoTrack = null, currentQRSerial = '', currentQRDataUrl = '', selectedCurrentQty = 0;
+
+  const LABEL_PRESETS = {
+    CL440: { title: 'PC 라벨 일괄 출력 (아이라벨 CL440 / 44칸)', desc: '48.5×25.4mm (4열×11행) · 인쇄 창에서 배율 100%(실제 크기), 여백 없음을 선택하세요.', cols: 4, rows: 11, totalCells: 44, cellW: 48.5, cellH: 25.4, marginTop: 9.0, marginLeft: 5.0, gapX: 2.0, gapY: 0.0 },
+    CL650: { title: 'PC 라벨 일괄 출력 (폼텍 LQ-3165 / 아이라벨 CL650 / 65칸)', desc: '38.1×21.2mm (5열×13행) · 소형 라벨 · 인쇄 창에서 배율 100%(실제 크기), 여백 없음을 선택하세요.', cols: 5, rows: 13, totalCells: 65, cellW: 38.1, cellH: 21.2, marginTop: 10.7, marginLeft: 4.75, gapX: 2.5, gapY: 0.0 }
+  };
+
+  function getActorEmail() { return localStorage.getItem('zygo_actor_email') || 'young.choi@ametek.com'; }
+  function setActorEmail() {
+    const next = prompt('로그에 기록할 이메일/이름을 입력하세요', getActorEmail());
+    if (next && next.trim()) {
+      localStorage.setItem('zygo_actor_email', next.trim());
+      document.getElementById('userDisplay').innerText = next.trim();
+    }
+  }
+
+  async function apiGet(action) {
+    if (!API_URL || API_URL.includes('YOUR_DEPLOYMENT_ID')) throw new Error('config.js에 API_URL을 설정하세요.');
+    const url = `${API_URL}?action=${encodeURIComponent(action)}&key=${encodeURIComponent(API_KEY)}`;
+    const res = await fetch(url, { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok || data.success === false) throw new Error(data.message || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function apiPost(body) {
+    if (!API_URL || API_URL.includes('YOUR_DEPLOYMENT_ID')) throw new Error('config.js에 API_URL을 설정하세요.');
+    const res = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ ...body, key: API_KEY })
+    });
+    const data = await res.json();
+    if (!res.ok || data.success === false) throw new Error(data.message || `HTTP ${res.status}`);
+    return data;
+  }
+
+  window.addEventListener('load', () => { lucide.createIcons(); document.getElementById('userDisplay').innerText = getActorEmail(); initApp(); });
+
+  function switchMainTab(tab) {
+    const invSec = document.getElementById('inventory-list-section'), qrSec = document.getElementById('qr-print-section');
+    const btnInv = document.getElementById('tab-btn-inventory'), btnQr = document.getElementById('tab-btn-qr-print');
+    if (tab === 'qr-print') {
+      invSec.classList.add('hidden'); qrSec.classList.remove('hidden');
+      btnQr.className = 'bg-indigo-600 text-white p-4 rounded-[24px] flex flex-col items-center shadow-indigo-100 shadow-xl active:scale-95 transition';
+      btnInv.className = 'bg-white text-slate-700 p-4 rounded-[24px] border border-slate-100 flex flex-col items-center shadow-sm active:scale-95 transition';
+      renderQRPrintTab();
+    } else {
+      qrSec.classList.add('hidden'); invSec.classList.remove('hidden');
+      btnInv.className = 'bg-indigo-600 text-white p-4 rounded-[24px] flex flex-col items-center shadow-indigo-100 shadow-xl active:scale-95 transition';
+      btnQr.className = 'bg-white text-slate-700 p-4 rounded-[24px] border border-slate-100 flex flex-col items-center shadow-sm active:scale-95 transition';
+    }
+    lucide.createIcons();
+  }
+
+  async function startScanner() {
+    document.getElementById('scan-modal').style.display = 'flex';
+    const statusEl = document.getElementById('scan-status-msg');
+    statusEl.innerText = '카메라를 여는 중...';
+    if (!codeReader) {
+      const hints = new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      codeReader = new ZXing.BrowserQRCodeReader(hints, 150);
+    }
+    const attempts = [
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+      { video: { facingMode: 'environment' } },
+      { video: true }
+    ];
+    let stream = null, lastErr = null;
+    for (const c of attempts) {
+      try { stream = await navigator.mediaDevices.getUserMedia(c); break; } catch (e) { lastErr = e; }
+    }
+    if (!stream) {
+      statusEl.innerText = `카메라 오류 (${lastErr?.name || 'Unknown'}) · 사진 인식 또는 직접 입력을 사용하세요.`;
+      return;
+    }
+    try {
+      const videoEl = document.getElementById('video');
+      videoEl.srcObject = stream;
+      videoEl.setAttribute('playsinline', 'true');
+      await videoEl.play();
+      videoTrack = stream.getVideoTracks()[0];
+      const caps = videoTrack.getCapabilities ? videoTrack.getCapabilities() : {};
+      const slider = document.getElementById('zoom-slider');
+      if (caps.focusMode && caps.focusMode.includes('continuous')) videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      if (caps.zoom) {
+        slider.style.display = 'block'; slider.min = caps.zoom.min; slider.max = caps.zoom.max; slider.step = caps.zoom.step || 0.1;
+        const z = Math.min(Math.max(1.4, caps.zoom.min), caps.zoom.max);
+        slider.value = z;
+        videoTrack.applyConstraints({ advanced: [{ zoom: z }] }).catch(() => {});
+        slider.oninput = async () => { try { await videoTrack.applyConstraints({ advanced: [{ zoom: parseFloat(slider.value) }] }); } catch (_) {} };
+      } else { slider.style.display = 'none'; }
+      statusEl.innerText = '사각형 안에 QR을 맞추세요 (15~20cm 거리 유지)';
+      await codeReader.decodeFromVideoElement(videoEl, (res) => {
+        if (res) { if (window.navigator.vibrate) window.navigator.vibrate(100); stopScanner(); openTxnModal(res.text.trim(), 'IN'); }
+      });
+    } catch (err) { statusEl.innerText = `스트림 초기화 오류 (${err.name}: ${err.message})`; }
+  }
+
+  async function decodeQRFromPhoto(event) {
+    const file = event.target.files && event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!codeReader) {
+      const hints = new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      codeReader = new ZXing.BrowserQRCodeReader(hints, 150);
+    }
+    setLoading(true);
+    const url = URL.createObjectURL(file);
+    try {
+      const result = await codeReader.decodeFromImageUrl(url);
+      stopScanner(); openTxnModal(result.text.trim(), 'IN');
+    } catch (_) { alert('사진에서 QR 코드를 인식하지 못했습니다.'); }
+    finally { URL.revokeObjectURL(url); setLoading(false); }
+  }
+
+  function switchToManualInput() { stopScanner(); openTxnModal('', 'IN'); }
+  function stopScanner() {
+    if (codeReader) { try { codeReader.reset(); } catch (_) {} }
+    if (videoTrack) { try { videoTrack.stop(); } catch (_) {} videoTrack = null; }
+    const videoEl = document.getElementById('video');
+    if (videoEl && videoEl.srcObject) { videoEl.srcObject.getTracks().forEach(t => t.stop()); videoEl.srcObject = null; }
+    document.getElementById('scan-modal').style.display = 'none';
+  }
+
+  async function initApp() {
+    setLoading(true);
+    try {
+      const data = await apiGet('sync');
+      allLogs = data.logs || []; masterData = data.master || [];
+      buildHeaderMap(masterData[0] || []); renderCalendar(allLogs); renderInventoryTable(masterData);
+    } catch (err) { alert('데이터 로딩 실패: ' + err.message); }
+    finally { setLoading(false); }
+  }
+
+  function buildHeaderMap(headers) { headerMap = {}; headers.forEach((h, i) => { headerMap[String(h).trim()] = i; }); }
+  function getCell(row, colName, fallbackIdx) { const idx = (headerMap[colName] !== undefined) ? headerMap[colName] : fallbackIdx; return (row && row[idx] !== undefined) ? row[idx] : ''; }
+
+  function renderInventoryTable(data) {
+    document.getElementById('inventory-header').innerHTML = '<tr><th class="p-3 text-left">Serial</th><th class="p-3 text-left">Product / Location</th><th class="p-3 text-center">Status</th><th class="p-3 text-right">Qty</th><th class="p-3 text-center">Action</th></tr>';
+    document.getElementById('inventory-body').innerHTML = data.slice(1).map(row => {
+      const serial = String(getCell(row, 'SerialNumber', 0)).trim(), name = String(getCell(row, 'ProductName', 1)).trim();
+      const location = getCell(row, 'Location', 4), status = getCell(row, 'Status', 6), qty = Number(getCell(row, 'TotalQty', 7)) || 0;
+      const safeSerial = serial.replace(/'/g, "\\'"), safeName = name.replace(/'/g, "\\'");
+      const badge = status === 'In Stock' ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600';
+      return `<tr class="hover:bg-slate-50 transition"><td onclick="showSerialLogs('${safeSerial}')" class="p-3 text-indigo-600 font-bold cursor-pointer underline decoration-indigo-200 whitespace-nowrap">${serial}</td><td class="p-3"><div class="font-semibold text-slate-800">${name}</div><div class="text-[10px] text-slate-400">${location}</div></td><td class="p-3 text-center"><span class="px-2 py-0.5 rounded-full text-[9px] font-bold ${badge}">${status}</span></td><td class="p-3 text-right font-black ${qty < 1 ? 'text-rose-500' : 'text-slate-900'}">${qty}</td><td class="p-3 text-center whitespace-nowrap"><div class="inline-flex items-center gap-1"><button onclick="openTxnModal('${safeSerial}', 'IN')" class="px-2.5 py-1 bg-indigo-50 text-indigo-600 rounded-lg font-bold text-[10px] hover:bg-indigo-100">입출고</button><button onclick="generateQRCode('${safeSerial}', '${safeName}')" class="px-2 py-1 bg-slate-100 text-slate-700 rounded-lg font-bold text-[10px] hover:bg-slate-200">QR</button></div></td></tr>`;
+    }).join('');
+  }
+
+  function fitTextWithEllipsis(ctx, text, maxWidth) {
+    if (ctx.measureText(text).width <= maxWidth) return text;
+    let t = text;
+    while (t.length > 0 && ctx.measureText(t + '...').width > maxWidth) t = t.slice(0, -1);
+    return t + '...';
+  }
+
+  function createQRLabelDataUrl(serial, productName) {
+    const cleanSerial = String(serial || '').trim(), cleanName = String(productName || '').trim();
+    const width = 485, height = 254, qrSize = 204, qrX = 20, qrY = (height - qrSize) / 2;
+    const qrCanvas = document.createElement('canvas');
+    new QRious({ element: qrCanvas, value: cleanSerial, size: qrSize, level: 'M', background: '#ffffff', foreground: '#000000' });
+    const finalCanvas = document.createElement('canvas'); finalCanvas.width = width; finalCanvas.height = height;
+    const ctx = finalCanvas.getContext('2d');
+    ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, width, height); ctx.drawImage(qrCanvas, qrX, qrY, qrSize, qrSize);
+    const textX = qrX + qrSize + 16, maxTextWidth = width - textX - 14;
+    ctx.fillStyle = '#0F172A'; ctx.font = "bold 28px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(fitTextWithEllipsis(ctx, cleanSerial, maxTextWidth), textX, height * 0.36);
+    ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(textX, height * 0.50); ctx.lineTo(width - 14, height * 0.50); ctx.stroke();
+    if (cleanName) {
+      ctx.fillStyle = '#334155'; const fs = cleanName.length > 18 ? 19 : 22;
+      ctx.font = `600 ${fs}px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif`;
+      ctx.fillText(fitTextWithEllipsis(ctx, cleanName, maxTextWidth), textX, height * 0.68);
+    }
+    return finalCanvas.toDataURL('image/png');
+  }
+
+  function generateQRCode(serial, name) {
+    currentQRSerial = String(serial).trim();
+    let resolvedName = String(name || '').trim();
+    if (!resolvedName) {
+      const found = masterData.slice(1).find(r => String(getCell(r, 'SerialNumber', 0)).trim() === currentQRSerial);
+      if (found) resolvedName = String(getCell(found, 'ProductName', 1)).trim();
+    }
+    currentQRDataUrl = createQRLabelDataUrl(currentQRSerial, resolvedName);
+    const container = document.getElementById('qrcode-display'); container.innerHTML = '';
+    const img = document.createElement('img'); img.src = currentQRDataUrl; img.alt = currentQRSerial; img.className = 'w-64 h-auto rounded-lg select-all';
+    container.appendChild(img); document.getElementById('qr-modal').style.display = 'flex';
+  }
+
+  function openQRFromTxnModal() {
+    const s = document.getElementById('field-serial').value.trim(), n = document.getElementById('field-productName').value.trim();
+    if (!s) return alert('먼저 SerialNumber를 입력하거나 선택해 주세요.');
+    generateQRCode(s, n);
+  }
+
+  async function shareQRForMobileLabel() {
+    if (!currentQRDataUrl) return;
+    try {
+      const blob = await (await fetch(currentQRDataUrl)).blob();
+      const file = new File([blob], `${currentQRSerial}.png`, { type: 'image/png' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: `Zygo QR - ${currentQRSerial}` }); return; }
+    } catch (_) {}
+    const a = document.createElement('a'); a.href = currentQRDataUrl; a.download = currentQRSerial + '.png'; document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  }
+
+  async function saveQRToDriveAction() {
+    if (!currentQRDataUrl) return;
+    setLoading(true);
+    try {
+      const res = await apiPost({ action: 'saveQr', serialNumber: currentQRSerial, base64DataUrl: currentQRDataUrl });
+      if (confirm('✅ 구글 드라이브에 라벨 이미지가 저장되었습니다.\n저장된 파일을 바로 열어서 확인/출력하시겠습니까?')) window.open(res.url, '_blank');
+    } catch (err) { alert('❌ 드라이브 저장 실패: ' + err.message); }
+    finally { setLoading(false); }
+  }
+
+  function onLabelPresetChange() {
+    const preset = LABEL_PRESETS[document.getElementById('cfg-label-preset').value] || LABEL_PRESETS.CL440;
+    document.getElementById('print-section-title').innerText = preset.title; document.getElementById('print-section-desc').innerText = preset.desc;
+    document.getElementById('max-cells-count').innerText = preset.totalCells; document.getElementById('cfg-margin-top').value = preset.marginTop;
+    document.getElementById('cfg-margin-left').value = preset.marginLeft; document.getElementById('cfg-gap-x').value = preset.gapX;
+    document.getElementById('cfg-gap-y').value = preset.gapY; document.getElementById('cfg-skip-cells').max = preset.totalCells - 1;
+    updateLabelSheetPreview();
+  }
+
+  function renderQRPrintTab() {
+    document.getElementById('qr-print-checklist').innerHTML = masterData.slice(1).map(row => {
+      const serial = String(getCell(row, 'SerialNumber', 0)).trim(), name = String(getCell(row, 'ProductName', 1)).trim(), location = String(getCell(row, 'Location', 4)).trim();
+      return `<div class="qr-chk-row flex items-center justify-between p-3 hover:bg-slate-50 text-xs" data-search="${(serial + ' ' + name + ' ' + location).toLowerCase()}"><label class="flex items-center gap-3 flex-1 cursor-pointer"><input type="checkbox" class="qr-print-chk w-4 h-4 accent-indigo-600 rounded" data-serial="${serial}" data-name="${name}" onchange="updateLabelSheetPreview()"><div><span class="font-black text-indigo-600 mr-2">${serial}</span><span class="font-semibold text-slate-800">${name}</span></div></label><div class="flex items-center gap-2"><span class="text-[10px] text-slate-400">매수:</span><input type="number" min="1" max="65" value="1" oninput="updateLabelSheetPreview()" class="qr-print-copies w-12 px-2 py-1 border border-slate-200 rounded-lg text-center font-bold text-xs"></div></div>`;
+    }).join('');
+    onLabelPresetChange();
+  }
+
+  function filterQRChecklist() {
+    const term = document.getElementById('qr-print-search').value.toLowerCase();
+    document.querySelectorAll('.qr-chk-row').forEach(r => { r.style.display = r.dataset.search.includes(term) ? 'flex' : 'none'; });
+  }
+  function toggleSelectAllQR(state) { document.querySelectorAll('.qr-print-chk').forEach(c => { c.checked = state; }); updateLabelSheetPreview(); }
+  function toggleSelectVisibleQR() {
+    document.querySelectorAll('.qr-chk-row').forEach(r => { if (r.style.display !== 'none') { const c = r.querySelector('.qr-print-chk'); if (c) c.checked = true; } });
+    updateLabelSheetPreview();
+  }
+
+  function updateLabelSheetPreview() {
+    const presetKey = document.getElementById('cfg-label-preset').value, preset = LABEL_PRESETS[presetKey] || LABEL_PRESETS.CL440;
+    const marginTop = parseFloat(document.getElementById('cfg-margin-top').value) || 0, marginLeft = parseFloat(document.getElementById('cfg-margin-left').value) || 0;
+    const gapX = parseFloat(document.getElementById('cfg-gap-x').value) || 0, gapY = parseFloat(document.getElementById('cfg-gap-y').value) || 0;
+    const skipCells = Math.max(0, Math.min(preset.totalCells - 1, parseInt(document.getElementById('cfg-skip-cells').value) || 0));
+    const labelQueue = [];
+    document.querySelectorAll('.qr-chk-row').forEach(r => {
+      const c = r.querySelector('.qr-print-chk'), copies = Math.max(1, parseInt(r.querySelector('.qr-print-copies').value) || 1);
+      if (c && c.checked) {
+        const u = createQRLabelDataUrl(c.dataset.serial, c.dataset.name);
+        for (let i = 0; i < copies && labelQueue.length + skipCells < preset.totalCells; i++) labelQueue.push(u);
+      }
+    });
+    document.getElementById('selected-qr-count').innerText = labelQueue.length;
+    const sheet = document.getElementById('label-print-sheet');
+    sheet.style.paddingTop = `${marginTop}mm`; sheet.style.paddingLeft = `${marginLeft}mm`;
+    const cellPad = presetKey === 'CL650' ? '0.6mm' : '1mm';
+    let html = `<div style="display: grid; grid-template-columns: repeat(${preset.cols}, ${preset.cellW}mm); column-gap: ${gapX}mm; row-gap: ${gapY}mm;">`;
+    for (let i = 0; i < preset.totalCells; i++) {
+      const idx = i - skipCells;
+      html += (idx >= 0 && idx < labelQueue.length)
+        ? `<div class="label-cell border border-dashed border-slate-200 box-border flex items-center justify-center overflow-hidden" style="width: ${preset.cellW}mm; height: ${preset.cellH}mm; padding: ${cellPad};"><img src="${labelQueue[idx]}" style="width: 100%; height: 100%; object-fit: contain;" /></div>`
+        : `<div class="label-cell border border-dashed border-slate-100 box-border flex items-center justify-center text-[9px] text-slate-200" style="width: ${preset.cellW}mm; height: ${preset.cellH}mm;">${i + 1}</div>`;
+    }
+    sheet.innerHTML = html + '</div>';
+  }
+
+  function openTxnModal(serial = '', defaultMode = 'IN') {
+    document.getElementById('txn-modal').style.display = 'flex'; document.getElementById('field-serial').value = serial;
+    document.getElementById('field-qty').value = 1; fillFormBySerial(serial); setTxnMode(defaultMode); lucide.createIcons();
+  }
+  function onSerialInput(val) { fillFormBySerial(val.trim()); updateQtyPreview(); }
+
+  function fillFormBySerial(serial) {
+    const badge = document.getElementById('item-badge'), title = document.getElementById('modal-title');
+    const found = masterData.slice(1).find(r => String(getCell(r, 'SerialNumber', 0)).trim() === String(serial).trim());
+    if (found && serial !== '') {
+      selectedCurrentQty = Number(getCell(found, 'TotalQty', 7)) || 0;
+      badge.innerText = '기존 등록 품목'; badge.className = 'inline-block px-2 py-0.5 rounded-md text-[10px] font-black uppercase bg-indigo-50 text-indigo-600 mb-1';
+      title.innerText = getCell(found, 'ProductName', 1) || serial;
+      document.getElementById('field-productName').value = getCell(found, 'ProductName', 1);
+      document.getElementById('field-priceUSD').value = getCell(found, 'PriceUSD', 2) || 0;
+      document.getElementById('field-unit').value = getCell(found, 'Unit', 3) || 'EA';
+      document.getElementById('field-location').value = getCell(found, 'Location', 4) || 'Warehouse';
+      document.getElementById('field-memo').value = getCell(found, 'Memo', 5);
+      document.getElementById('field-status').value = getCell(found, 'Status', 6) || 'In Stock';
+      document.getElementById('field-descripstion').value = getCell(found, 'Descripstion', 9);
+      document.getElementById('display-last-date').innerText = getCell(found, 'LastTxnDate', 8) || '-';
+    } else {
+      selectedCurrentQty = 0;
+      badge.innerText = serial ? '신규 QR / 미등록 품목' : '신규 품목 등록'; badge.className = 'inline-block px-2 py-0.5 rounded-md text-[10px] font-black uppercase bg-emerald-50 text-emerald-600 mb-1';
+      title.innerText = serial ? `신규 등록 (${serial})` : '신규 입출고 등록';
+      ['field-productName', 'field-memo'].forEach(id => document.getElementById(id).value = '');
+      document.getElementById('field-priceUSD').value = 0; document.getElementById('field-unit').value = 'EA';
+      document.getElementById('field-location').value = 'Warehouse'; document.getElementById('field-status').value = 'In Stock';
+      document.getElementById('field-descripstion').value = 'New Registration'; document.getElementById('display-last-date').innerText = '오늘 날짜로 신규 기록';
+    }
+    updateQtyPreview();
+  }
+
+  function setTxnMode(mode) {
+    document.getElementById('txn-type').value = mode;
+    const btnIn = document.getElementById('btn-mode-in'), btnOut = document.getElementById('btn-mode-out'), st = document.getElementById('field-status'), sub = document.getElementById('btn-submit-txn');
+    if (mode === 'IN') {
+      btnIn.className = 'h-12 rounded-2xl font-black text-sm flex items-center justify-center gap-2 border-2 border-emerald-600 bg-emerald-600 text-white shadow-md shadow-emerald-100 transition';
+      btnOut.className = 'h-12 rounded-2xl font-black text-sm flex items-center justify-center gap-2 border-2 border-slate-200 bg-white text-slate-400 transition';
+      st.value = 'In Stock'; sub.innerText = '입고 저장하기'; sub.className = 'flex-[2] bg-emerald-600 text-white h-12 rounded-2xl font-black text-xs uppercase shadow-lg shadow-emerald-100 active:scale-95 transition';
+    } else {
+      btnOut.className = 'h-12 rounded-2xl font-black text-sm flex items-center justify-center gap-2 border-2 border-rose-600 bg-rose-600 text-white shadow-md shadow-rose-100 transition';
+      btnIn.className = 'h-12 rounded-2xl font-black text-sm flex items-center justify-center gap-2 border-2 border-slate-200 bg-white text-slate-400 transition';
+      if (st.value === 'In Stock') st.value = 'Rent';
+      sub.innerText = '출고 저장하기'; sub.className = 'flex-[2] bg-rose-600 text-white h-12 rounded-2xl font-black text-xs uppercase shadow-lg shadow-rose-100 active:scale-95 transition';
+    }
+    updateQtyPreview();
+  }
+
+  function updateQtyPreview() {
+    const mode = document.getElementById('txn-type').value, delta = Number(document.getElementById('field-qty').value) || 0;
+    const after = (mode === 'IN') ? (selectedCurrentQty + delta) : (selectedCurrentQty - delta);
+    document.getElementById('display-current-qty').innerText = selectedCurrentQty;
+    const el = document.getElementById('display-after-qty'); el.innerText = after;
+    el.className = after < 0 ? 'text-lg font-black text-rose-600' : 'text-lg font-black text-indigo-600';
+  }
+
+  async function submitTxnForm(e) {
+    e.preventDefault();
+    const payload = Object.fromEntries(new FormData(e.target)); payload.actorEmail = getActorEmail();
+    setLoading(true);
+    try {
+      const res = await apiPost({ action: 'saveTxn', payload });
+      closeModals(); await initApp(); if (res.isNew) generateQRCode(res.serial, res.productName);
+    } catch (err) { alert('⚠️ 처리 실패: ' + err.message); }
+    finally { setLoading(false); }
+  }
+
+  function showSerialLogs(serial) {
+    const filtered = allLogs.filter(l => String(l[1]) === String(serial)).reverse();
+    document.getElementById('serial-log-body').innerHTML = filtered.map(l => `<tr class="border-b border-slate-50"><td class="p-3 text-slate-400">${String(l[3]).split(' ')[0]}</td><td class="p-3 font-bold ${l[4]==='IN'?'text-emerald-500':'text-rose-400'}">${l[4]} (${l[9] || ''})</td><td class="p-3 text-slate-500">${l[8]} ${l[5] || 'EA'}</td><td class="p-3 text-right font-black text-indigo-900">${l[11]}</td></tr>`).join('') || '<tr><td class="p-10 text-center text-slate-300">No History</td></tr>';
+    document.getElementById('log-modal-title').innerText = `History: ${serial}`;
+    document.getElementById('btn-log-to-txn').onclick = () => { closeModals(); openTxnModal(serial, 'IN'); };
+    document.getElementById('serial-log-modal').style.display = 'flex';
+  }
+
+  function renderCalendar(logs) {
+    const el = document.getElementById('calendar'); if (calendar) calendar.destroy();
+    calendar = new FullCalendar.Calendar(el, {
+      initialView: 'dayGridMonth', height: 'auto', headerToolbar: { left: 'prev', center: 'title', right: 'next' },
+      events: logs.map(l => ({ title: `[${l[4]}] ${l[2]}`, start: l[3], color: l[4] === 'IN' ? '#10b981' : '#f43f5e', extendedProps: { serial: l[1] } })),
+      eventClick: (i) => { if (i.event.extendedProps.serial) openTxnModal(i.event.extendedProps.serial, 'IN'); }
+    });
+    calendar.render();
+  }
+
+  function closeModals() { document.querySelectorAll('.modal-overlay').forEach(m => m.style.display = 'none'); stopScanner(); }
+  function setLoading(s) { document.getElementById('loader').style.display = s ? 'flex' : 'none'; }
+  function filterTable() { const t = document.getElementById('table-search').value.toLowerCase(); document.querySelectorAll('#inventory-body tr').forEach(r => { r.style.display = r.innerText.toLowerCase().includes(t) ? '' : 'none'; }); }
+
+  async function downloadCSV() {
+    setLoading(true);
+    try {
+      const data = await apiGet('csv');
+      const b = new Blob(['\ufeff' + data.csv], { type: 'text/csv' });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'Zygo_Inventory_Logs.csv'; a.click();
+    } catch (err) { alert('CSV 다운로드 실패: ' + err.message); }
+    finally { setLoading(false); }
+  }
+  </script>
+</body>
+</html>
