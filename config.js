@@ -1,4 +1,4 @@
 window.ZYGO_CONFIG = {
-  API_URL: 'https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec',
+  API_URL: 'https://yh4762.github.io/zygo-inventory/config.js',
   API_KEY: 'ZYGO'
 };
