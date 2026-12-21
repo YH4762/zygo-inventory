@@ -37,6 +37,7 @@
     </div>
   </div>
 
+  <!-- 1. QR 스캐너 모달 -->
   <div id="scan-modal" class="modal-overlay">
     <div class="glass p-6 rounded-[32px] w-full max-w-sm flex flex-col items-center shadow-2xl">
       <div class="w-full flex justify-between items-center mb-4 px-2">
@@ -56,6 +57,7 @@
     </div>
   </div>
 
+  <!-- 2. 입출고 통합 모달 -->
   <div id="txn-modal" class="modal-overlay">
     <div class="glass txn-modal-content shadow-2xl border border-white/60 overflow-hidden">
       <div class="px-6 pt-5 pb-3 border-b border-slate-100 flex justify-between items-center bg-white">
@@ -156,6 +158,7 @@
     </div>
   </div>
 
+  <!-- 상단 네비게이션 -->
   <nav class="bg-white border-b border-slate-100 p-4 sticky top-0 z-50 flex justify-between items-center gap-2">
     <div class="flex items-center gap-2">
       <div class="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white"><i data-lucide="box" class="w-5 h-5"></i></div>
@@ -259,6 +262,7 @@
   const API_URL = (window.ZYGO_CONFIG && window.ZYGO_CONFIG.API_URL) || '';
   const API_KEY = (window.ZYGO_CONFIG && window.ZYGO_CONFIG.API_KEY) || '';
   let calendar = null, allLogs = [], masterData = [], headerMap = {}, codeReader = null, videoTrack = null, currentQRSerial = '', currentQRDataUrl = '', selectedCurrentQty = 0;
+  let scanTimer = null, scanBusy = false;
 
   const LABEL_PRESETS = {
     CL440: { title: 'PC 라벨 일괄 출력 (아이라벨 CL440 / 44칸)', desc: '48.5×25.4mm (4열×11행) · 인쇄 창에서 배율 100%(실제 크기), 여백 없음을 선택하세요.', cols: 4, rows: 11, totalCells: 44, cellW: 48.5, cellH: 25.4, marginTop: 9.0, marginLeft: 5.0, gapX: 2.0, gapY: 0.0 },
@@ -317,17 +321,20 @@
     document.getElementById('scan-modal').style.display = 'flex';
     const statusEl = document.getElementById('scan-status-msg');
     statusEl.innerText = '카메라를 여는 중...';
+
     if (!codeReader) {
       const hints = new Map();
       hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
       hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
       codeReader = new ZXing.BrowserQRCodeReader(hints, 150);
     }
+
     const attempts = [
       { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
       { video: { facingMode: 'environment' } },
       { video: true }
     ];
+
     let stream = null, lastErr = null;
     for (const c of attempts) {
       try { stream = await navigator.mediaDevices.getUserMedia(c); break; } catch (e) { lastErr = e; }
@@ -336,27 +343,102 @@
       statusEl.innerText = `카메라 오류 (${lastErr?.name || 'Unknown'}) · 사진 인식 또는 직접 입력을 사용하세요.`;
       return;
     }
+
     try {
       const videoEl = document.getElementById('video');
       videoEl.srcObject = stream;
       videoEl.setAttribute('playsinline', 'true');
       await videoEl.play();
       videoTrack = stream.getVideoTracks()[0];
+
       const caps = videoTrack.getCapabilities ? videoTrack.getCapabilities() : {};
       const slider = document.getElementById('zoom-slider');
-      if (caps.focusMode && caps.focusMode.includes('continuous')) videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      if (caps.focusMode && caps.focusMode.includes('continuous')) {
+        videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      }
       if (caps.zoom) {
-        slider.style.display = 'block'; slider.min = caps.zoom.min; slider.max = caps.zoom.max; slider.step = caps.zoom.step || 0.1;
+        slider.style.display = 'block';
+        slider.min = caps.zoom.min;
+        slider.max = caps.zoom.max;
+        slider.step = caps.zoom.step || 0.1;
         const z = Math.min(Math.max(1.4, caps.zoom.min), caps.zoom.max);
         slider.value = z;
         videoTrack.applyConstraints({ advanced: [{ zoom: z }] }).catch(() => {});
-        slider.oninput = async () => { try { await videoTrack.applyConstraints({ advanced: [{ zoom: parseFloat(slider.value) }] }); } catch (_) {} };
-      } else { slider.style.display = 'none'; }
-      statusEl.innerText = '사각형 안에 QR을 맞추세요 (15~20cm 거리 유지)';
-      await codeReader.decodeFromVideoElement(videoEl, (res) => {
-        if (res) { if (window.navigator.vibrate) window.navigator.vibrate(100); stopScanner(); openTxnModal(res.text.trim(), 'IN'); }
-      });
-    } catch (err) { statusEl.innerText = `스트림 초기화 오류 (${err.name}: ${err.message})`; }
+        slider.oninput = async () => {
+          try { await videoTrack.applyConstraints({ advanced: [{ zoom: parseFloat(slider.value) }] }); } catch (_) {}
+        };
+      } else {
+        slider.style.display = 'none';
+      }
+
+      const hasNativeDetector = ('BarcodeDetector' in window);
+      let nativeDetector = null;
+      if (hasNativeDetector) {
+        try {
+          nativeDetector = new BarcodeDetector({ formats: ['qr_code'] });
+        } catch (_) {
+          nativeDetector = null;
+        }
+      }
+
+      const workCanvas = document.createElement('canvas');
+      const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+
+      statusEl.innerText = hasNativeDetector
+        ? 'QR을 사각형에 맞추세요 (고속 인식 활성)'
+        : 'QR을 사각형에 맞추세요 (15~20cm 거리 유지)';
+
+      const onDecoded = (rawText) => {
+        const text = String(rawText || '').trim();
+        if (!text) return;
+        if (window.navigator.vibrate) window.navigator.vibrate(100);
+        stopScanner();
+        openTxnModal(text, 'IN');
+      };
+
+      const tick = async () => {
+        if (scanBusy || !videoEl.srcObject) return;
+        if (videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+          scanTimer = setTimeout(tick, 120);
+          return;
+        }
+        scanBusy = true;
+        try {
+          const vw = videoEl.videoWidth;
+          const vh = videoEl.videoHeight;
+          const cropSize = Math.floor(Math.min(vw, vh) * 0.72);
+          const sx = Math.floor((vw - cropSize) / 2);
+          const sy = Math.floor((vh - cropSize) / 2);
+
+          workCanvas.width = 640;
+          workCanvas.height = 640;
+          workCtx.drawImage(videoEl, sx, sy, cropSize, cropSize, 0, 0, 640, 640);
+
+          if (nativeDetector) {
+            const barcodes = await nativeDetector.detect(workCanvas);
+            if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+              onDecoded(barcodes[0].rawValue);
+              return;
+            }
+          }
+
+          const dataUrl = workCanvas.toDataURL('image/jpeg', 0.85);
+          const result = await codeReader.decodeFromImageUrl(dataUrl);
+          if (result && result.text) {
+            onDecoded(result.text);
+            return;
+          }
+        } catch (_) {
+        } finally {
+          scanBusy = false;
+        }
+        scanTimer = setTimeout(tick, 160);
+      };
+
+      scanTimer = setTimeout(tick, 250);
+    } catch (err) {
+      statusEl.innerText = `스트림 초기화 오류 (${err.name}: ${err.message})`;
+    }
   }
 
   async function decodeQRFromPhoto(event) {
@@ -379,11 +461,20 @@
   }
 
   function switchToManualInput() { stopScanner(); openTxnModal('', 'IN'); }
+
   function stopScanner() {
+    if (scanTimer) {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+    }
+    scanBusy = false;
     if (codeReader) { try { codeReader.reset(); } catch (_) {} }
     if (videoTrack) { try { videoTrack.stop(); } catch (_) {} videoTrack = null; }
     const videoEl = document.getElementById('video');
-    if (videoEl && videoEl.srcObject) { videoEl.srcObject.getTracks().forEach(t => t.stop()); videoEl.srcObject = null; }
+    if (videoEl && videoEl.srcObject) {
+      videoEl.srcObject.getTracks().forEach(t => t.stop());
+      videoEl.srcObject = null;
+    }
     document.getElementById('scan-modal').style.display = 'none';
   }
 
