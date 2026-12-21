@@ -1,4 +1,4 @@
 window.ZYGO_CONFIG = {
-  API_URL: 'https://script.google.com/macros/s/AKfycbysApXKXsiZ9ik-kpT7YLTWQcT8jneoMgEu4iNMYwr1WSNywXGoWBx2l_0hZ58Tf1Dstw/exec',
+  API_URL: 'https://script.google.com/macros/s/AKfycbzTs9I7DWN8pUF386RjXUVj5LBY_MSHQJMBZG9t55mca4SeKLUGfwkZyhDP8CxOc6LXLg/exec',
   API_KEY: 'ZYGO'
 };
